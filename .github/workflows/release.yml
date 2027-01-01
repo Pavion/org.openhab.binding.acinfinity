@@ -1,0 +1,180 @@
+name: Build and Release Binding
+
+on:
+  workflow_dispatch:
+    inputs:
+      binding_ref:
+        description: 'Branch oder Tag deines Bindings (z. B. master oder 5.2.0)'
+        required: true
+        default: 'master'
+        type: string
+      openhab_ref:
+        description: 'Branch oder Tag von openhab-addons (z. B. main oder 5.2.0)'
+        required: true
+        default: 'main'
+        type: string
+      create_release:
+        description: 'Als GitHub-Release veröffentlichen? (Aus = nur JAR als Download)'
+        required: true
+        default: false
+        type: boolean
+      release_note:
+        description: 'Optionale eigene Beschreibung für das Release'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Binding auschecken
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.binding_ref }}
+          path: binding
+
+      - name: openhab-addons auschecken
+        uses: actions/checkout@v4
+        with:
+          repository: openhab/openhab-addons
+          ref: ${{ inputs.openhab_ref }}
+          path: openhab-addons
+          fetch-depth: 1
+
+      - name: Binding-Kennung ermitteln
+        id: binding_meta
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          namespace = "{http://maven.apache.org/POM/4.0.0}"
+          pom = ET.parse("binding/pom.xml")
+          binding_id = pom.findtext(f"{namespace}artifactId")
+          prefix = "org.openhab.binding."
+          if not binding_id or not re.fullmatch(r"org\.openhab\.binding\.[A-Za-z0-9][A-Za-z0-9._-]*", binding_id):
+              raise ValueError("Invalid or missing binding artifact ID")
+          binding_name = binding_id.removeprefix(prefix)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"binding_id={binding_id}", file=output)
+              print(f"binding_name={binding_name}", file=output)
+          PY
+
+      - name: Commit-SHA des Bindings merken
+        id: binding_info
+        run: |
+          cd binding
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Java 21 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+          cache-dependency-path: 'openhab-addons/pom.xml'
+
+      - name: Binding einfügen und JAR bauen (ohne unnötige Checks)
+        id: build_info
+        env:
+          BINDING_ID: ${{ steps.binding_meta.outputs.binding_id }}
+        run: |
+          BINDING_DIR="openhab-addons/bundles/${BINDING_ID}"
+          rm -rf "$BINDING_DIR"
+          mkdir -p "$BINDING_DIR"
+          cp -a binding/. "$BINDING_DIR/"
+          rm -rf "$BINDING_DIR/.git"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import xml.etree.ElementTree as ET
+
+          namespace = "{http://maven.apache.org/POM/4.0.0}"
+          bundles_pom = Path("openhab-addons/bundles/pom.xml")
+          bundles = ET.parse(bundles_pom)
+          version = bundles.findtext(f"{namespace}parent/{namespace}version")
+          if not version:
+              raise ValueError("openHAB bundles parent version not found")
+
+          binding_id = os.environ["BINDING_ID"]
+          binding_pom = bundles_pom.parent / binding_id / "pom.xml"
+          binding = ET.parse(binding_pom)
+          parent_version = binding.find(f"{namespace}parent/{namespace}version")
+          if parent_version is None:
+              raise ValueError("Binding parent version not found")
+          parent_version.text = version
+          ET.register_namespace("", namespace[1:-1])
+          ET.register_namespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
+          binding.write(binding_pom, encoding="utf-8", xml_declaration=True)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"parent_version={version}", file=output)
+
+          modules = bundles.find(f"{namespace}modules")
+          if modules is None:
+              raise ValueError("openHAB bundles modules not found")
+          if not any(module.text == binding_id for module in modules):
+              contents = bundles_pom.read_text()
+              bundles_pom.write_text(contents.replace(
+                  "</modules>", f"  <module>{binding_id}</module>\n  </modules>", 1))
+          PY
+
+          cd openhab-addons
+          mvn -B \
+            -pl "bundles/${BINDING_ID}" \
+            -DskipChecks \
+            -DskipTests \
+            -Dspotless.check.skip=true \
+            -Dcheckstyle.skip=true \
+            -Dspotbugs.skip=true \
+            -Dpmd.skip=true \
+            -Dsat.skip=true \
+            -Dlicense.skip=true \
+            clean package
+
+      - name: Gebaute JAR einsammeln
+        env:
+          BINDING_ID: ${{ steps.binding_meta.outputs.binding_id }}
+          PARENT_VERSION: ${{ steps.build_info.outputs.parent_version }}
+        run: |
+          mkdir -p dist
+          JAR="openhab-addons/bundles/${BINDING_ID}/target/${BINDING_ID}-${PARENT_VERSION}.jar"
+          test -f "$JAR" || { echo "Expected JAR not found: $JAR"; exit 1; }
+          cp "$JAR" dist/
+          ls -la dist/
+          test -n "$(ls -A dist)"
+
+      - name: Tag-Namen erzeugen
+        id: meta
+        env:
+          PARENT_VERSION: ${{ steps.build_info.outputs.parent_version }}
+        run: |
+          RELEASE_VERSION="${PARENT_VERSION%-SNAPSHOT}"
+          TAG="${RELEASE_VERSION}.$(date -u +'%Y%m%d%H%M')"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Erzeugter Tag: $TAG"
+
+      - name: JAR als Download-Artifact speichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.binding_meta.outputs.binding_name }}-${{ steps.meta.outputs.tag }}
+          path: dist/*.jar
+
+      - name: GitHub-Release erstellen und JAR anhängen
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.binding_info.outputs.sha }}
+          name: "Release ${{ steps.meta.outputs.tag }}"
+          body: ${{ inputs.release_note }}
+          generate_release_notes: true
+          files: dist/*.jar
